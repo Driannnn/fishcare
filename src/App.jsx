@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { DEVICE_ID, supabase } from './lib/supabase';
+import { DEVICE_ID, getBuzzerStatus, setMute, supabase } from './lib/supabase';
 import TrendChart from './components/TrendChart';
 
 function formatTime(iso) {
@@ -35,16 +35,18 @@ function getWaterStatus(pct) {
 export default function App() {
   const [sensorRows, setSensorRows] = useState([]);
   const [pump, setPump] = useState(null);
+  const [buzzer, setBuzzer] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [pumpBusy, setPumpBusy] = useState(false);
+  const [buzzerBusy, setBuzzerBusy] = useState(false);
   const [chartMetric, setChartMetric] = useState('temperature');
   const [nowMs, setNowMs] = useState(Date.now());
 
   const fetchAll = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [sensorRes, pumpRes] = await Promise.all([
+      const [sensorRes, pumpRes, buzzerData] = await Promise.all([
         supabase
           .from('sensor_data')
           .select('*')
@@ -56,6 +58,7 @@ export default function App() {
           .select('*')
           .eq('device_id', DEVICE_ID)
           .maybeSingle(),
+        getBuzzerStatus().catch(() => null),
       ]);
 
       if (sensorRes.error) throw sensorRes.error;
@@ -63,6 +66,9 @@ export default function App() {
 
       setSensorRows(sensorRes.data || []);
       setPump(pumpRes.data || null);
+      if (buzzerData) {
+        setBuzzer(buzzerData);
+      }
       setError(null);
     } catch (err) {
       setError(err.message || 'Gagal mengambil data dari Supabase.');
@@ -98,6 +104,18 @@ export default function App() {
         },
         (payload) => {
           if (payload.new) setPump(payload.new);
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'buzzer_control',
+          filter: `device_id=eq.${DEVICE_ID}`,
+        },
+        (payload) => {
+          if (payload.new) setBuzzer(payload.new);
         }
       )
       .subscribe();
@@ -153,6 +171,21 @@ export default function App() {
     }
   };
 
+  const sendBuzzerMute = async (mute) => {
+    setBuzzerBusy(true);
+    try {
+      await setMute(mute);
+      setBuzzer((prev) =>
+        prev ? { ...prev, mute_command: mute } : { mute_command: mute }
+      );
+      setError(null);
+    } catch (err) {
+      setError(err.message || 'Gagal mengirim perintah buzzer.');
+    } finally {
+      setBuzzerBusy(false);
+    }
+  };
+
   const tempStatus = getTempStatus(latest?.temperature);
   const phStatus = getPhStatus(latest?.ph);
   const waterStatus = getWaterStatus(latest?.water_level_percent);
@@ -164,7 +197,6 @@ export default function App() {
 
   const r1SyncPending = pump && r1Cmd !== r1Actual;
   const r2SyncPending = pump && r2Cmd !== r2Actual;
-  const anyPumpActive = r1Cmd || r2Cmd || r1Actual || r2Actual;
 
   return (
     <div className="app-shell">
@@ -274,11 +306,11 @@ export default function App() {
             </div>
             <button
               type="button"
-              className="btn btn-danger"
-              disabled={!pump || pumpBusy || !anyPumpActive}
-              onClick={() => sendPumpCommand(false, false)}
+              className={`btn ${buzzer?.mute_command ? 'btn-ghost' : 'btn-danger'}`}
+              disabled={buzzerBusy}
+              onClick={() => sendBuzzerMute(!buzzer?.mute_command)}
             >
-              Matikan Semua Pompa
+              {buzzer?.mute_command ? 'Aktifkan Buzzer' : 'Matikan Buzzer'}
             </button>
           </div>
 
@@ -301,14 +333,22 @@ export default function App() {
               <div className="pump-actions">
                 <button
                   type="button"
-                  className={`btn ${r1Cmd ? 'btn-stop' : 'btn-primary'}`}
-                  disabled={!pump || pumpBusy || (!r1Cmd && (r2Cmd || r2Actual))}
-                  onClick={() => sendPumpCommand(!r1Cmd, false)}
+                  className="btn btn-primary"
+                  disabled={!pump || pumpBusy || r1Cmd || r2Cmd || r2Actual}
+                  onClick={() => sendPumpCommand(true, false)}
                 >
-                  {r1Cmd ? 'Matikan Penguras' : 'Nyalakan Penguras'}
+                  Nyalakan Relay 1
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-stop"
+                  disabled={!pump || pumpBusy}
+                  onClick={() => sendPumpCommand(false, r2Cmd)}
+                >
+                  Matikan Relay 1
                 </button>
                 {!r1Cmd && (r2Cmd || r2Actual) && (
-                  <span className="interlock-note">Matikan Pompa Pengisi dahulu</span>
+                  <span className="interlock-note">Matikan Relay 2 dahulu</span>
                 )}
               </div>
             </article>
@@ -331,14 +371,22 @@ export default function App() {
               <div className="pump-actions">
                 <button
                   type="button"
-                  className={`btn ${r2Cmd ? 'btn-stop' : 'btn-primary'}`}
-                  disabled={!pump || pumpBusy || (!r2Cmd && (r1Cmd || r1Actual))}
-                  onClick={() => sendPumpCommand(false, !r2Cmd)}
+                  className="btn btn-primary"
+                  disabled={!pump || pumpBusy || r2Cmd || r1Cmd || r1Actual}
+                  onClick={() => sendPumpCommand(false, true)}
                 >
-                  {r2Cmd ? 'Matikan Pengisi' : 'Nyalakan Pengisi'}
+                  Nyalakan Relay 2
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-stop"
+                  disabled={!pump || pumpBusy}
+                  onClick={() => sendPumpCommand(r1Cmd, false)}
+                >
+                  Matikan Relay 2
                 </button>
                 {!r2Cmd && (r1Cmd || r1Actual) && (
-                  <span className="interlock-note">Matikan Pompa Penguras dahulu</span>
+                  <span className="interlock-note">Matikan Relay 1 dahulu</span>
                 )}
               </div>
             </article>
